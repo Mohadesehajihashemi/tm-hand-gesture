@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Hand Gesture Recognition (Like / Dislike / Neutral)</title>
+  <style>
+    :root{--bg:#0b1020;--fg:#eef2ff;--muted:#93c5fd;--frame:#334155;}
+    *{box-sizing:border-box;font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,Arial}
+    body{margin:0;background:var(--bg);color:var(--fg);text-align:center;padding:20px}
+    h2{margin:8px 0 4px}
+    p{margin:0 0 12px;color:#cbd5e1}
+    input{padding:8px 10px;border-radius:10px;border:1px solid #2a3e91;background:#0b112d;color:#e2e8f0}
+    button{padding:10px 16px;border:none;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer;margin:4px 6px}
+    button:hover{filter:brightness(1.08)}
+    video{width:72%;max-width:980px;border:2px solid var(--frame);border-radius:12px;margin:12px auto;display:block;background:#000}
+    .bar{height:10px;background:#1e293b;border-radius:6px;overflow:hidden;margin:6px auto 0;width:72%;max-width:980px}
+    .bar>i{display:block;height:100%;background:linear-gradient(90deg,#22c55e,#3b82f6);width:0%}
+    .prob{font-size:14px;color:#a5b4fc;margin-top:4px}
+    #status{font-size:12px;color:var(--muted);margin:8px 0}
+    #status.err{color:#fca5a5}
+    #all{max-width:72%;margin:8px auto 0;text-align:left;font-size:13px;color:#cbd5e1;line-height:1.6}
+    .footer{font-size:11px;color:#94a3b8;margin-top:10px}
+  </style>
+
+  <!-- TFJS + fallback CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.15.0/dist/tf.min.js"
+          onerror="var s=document.createElement('script');s.src='https://unpkg.com/@tensorflow/tfjs@4.15.0/dist/tf.min.js';document.head.appendChild(s);"></script>
+  <!-- Teachable Machine Image + fallback -->
+  <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"
+          onerror="var s=document.createElement('script');s.src='https://unpkg.com/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js';document.head.appendChild(s);"></script>
+</head>
+<body>
+  <h2>Hand Gesture Recognition Demo</h2>
+  <p>Classes: Like 👍 / Dislike 👎 / Neutral ✋</p>
+
+  <div>
+    <input id="modelDir" type="text" value="./model/" style="width:240px" />
+    <button id="btnLoad">Load Model</button>
+    <button id="btnStart">Start Camera</button>
+  </div>
+  <div id="status">Status: idle</div>
+
+  <video id="webcam" autoplay playsinline muted></video>
+
+  <h3 id="label" style="margin:6px 0 0">Class: —</h3>
+  <div class="bar"><i id="bar"></i></div>
+  <div class="prob" id="prob">—</div>
+  <div id="all"></div>
+
+  <div class="footer">Tip: if predictions flicker, ensure good lighting and keep the hand fully in frame.</div>
+
+  <script>
+    // ---- smoothing + threshold params ----
+    const K = 8;           // moving-average window (frames)
+    const THRESH = 0.75;   // confidence threshold to show a class; otherwise "Unsure"
+
+    // ---- runtime state ----
+    let model = null;
+    let running = false;
+    let stream = null;
+    let hist = [];         // last K frames of probs
+    let classOrder = null; // stable label order
+
+    // ---- helpers ----
+    function setStatus(msg, isErr=false){
+      const el = document.getElementById("status");
+      el.textContent = "Status: " + msg;
+      el.className = isErr ? "err" : "";
+      (isErr?console.error:console.log)(msg);
+    }
+
+    async function loadModel(){
+      try{
+        if (typeof tmImage === "undefined"){
+          setStatus("tmImage is undefined (CDN blocked?).", true);
+          return;
+        }
+        const dir = document.getElementById("modelDir").value.trim();
+        if (!dir.endsWith("/")){ setStatus("Model path must end with '/'", true); return; }
+
+        setStatus("Loading model…");
+        model = await tmImage.load(dir + "model.json", dir + "metadata.json");
+        // reset state
+        hist = []; classOrder = null;
+        setStatus("Model loaded ✔");
+      }catch(e){
+        setStatus("Load failed: " + (e?.message || e), true);
+      }
+    }
+
+    async function start(){
+      try{
+        if(!model){ setStatus("Load the model first.", true); return; }
+        setStatus("Requesting camera…");
+        stream = await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+        const vid = document.getElementById("webcam");
+        vid.srcObject = stream;
+        await vid.play();
+        running = true;
+        requestAnimationFrame(loop);
+        setStatus("Running…");
+      }catch(e){
+        setStatus("Camera error: " + (e?.message || e), true);
+      }
+    }
+
+    async function loop(){
+      if(!running) return;
+      try{
+        const vid = document.getElementById("webcam");
+        const preds = await model.predict(vid);
+
+        // fix label order once (first frame)
+        if(!classOrder) classOrder = preds.map(p => p.className);
+
+        // current frame probs in fixed order
+        const frameProbs = classOrder.map(lbl => {
+          const f = preds.find(p => p.className === lbl);
+          return f ? f.probability : 0;
+        });
+        hist.push(frameProbs);
+        if(hist.length > K) hist.shift();
+
+        // moving-average per class
+        const avg = classOrder.map((_,i)=> hist.reduce((s,f)=> s + f[i], 0) / hist.length);
+
+        // choose best
+        const maxIdx = avg.reduce((best,iProb,idx)=> avg[idx] > avg[best] ? idx : best, 0);
+        const bestLabel = classOrder[maxIdx];
+        const bestProb  = avg[maxIdx];
+
+        // thresholded display
+        const showLabel = (bestProb >= THRESH) ? bestLabel : "Unsure";
+        document.getElementById("label").innerText = "Class: " + showLabel;
+        document.getElementById("bar").style.width = (bestProb*100) + "%";
+        document.getElementById("prob").innerText = (bestProb*100).toFixed(1) + "%";
+
+        // list all classes (sorted by avg prob)
+        const sorted = classOrder.map((lbl,i)=>({lbl, p:avg[i]})).sort((a,b)=> b.p - a.p);
+        document.getElementById("all").innerHTML =
+          sorted.map(o => `${o.lbl}: ${(o.p*100).toFixed(1)}%`).join(" • ");
+
+      }catch(e){
+        setStatus("Predict error: " + (e?.message || e), true);
+      }
+      requestAnimationFrame(loop);
+    }
+
+    // ---- wire buttons ----
+    document.getElementById("btnLoad").onclick = loadModel;
+    document.getElementById("btnStart").onclick = start;
+
+    // ---- cleanup ----
+    window.addEventListener("beforeunload", ()=>{
+      running = false;
+      if(stream) stream.getTracks().forEach(t => t.stop());
+    });
+  </script>
+</body>
+</html>
